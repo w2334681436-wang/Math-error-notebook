@@ -1,3 +1,4 @@
+import { Zip, ZipPassThrough } from 'fflate';
 import {
   MISTAKE_PACK_FORMAT,
   MISTAKE_PACK_IMAGE_TYPES,
@@ -87,14 +88,23 @@ async function packMistake(record) {
   };
 }
 
-export async function buildMistakePackFile(db, { subjectId, subjectName, ids, onProgress }) {
-  if (!ids.length || ids.length > MISTAKE_PACK_MAX_ITEMS) {
-    throw new Error(`请勾选 1 至 ${MISTAKE_PACK_MAX_ITEMS} 道错题`);
-  }
+const JSON_MIME = 'application/json;charset=utf-8';
 
-  const header = JSON.stringify({ format: MISTAKE_PACK_FORMAT, version: 1, subject: subjectName });
-  const chunks = [new Blob([header.slice(0, -1), ',"items":['])];
-  let bytes = chunks[0].size + 2;
+async function* buildMistakePacks(db, { subjectId, subjectName, ids, onProgress }, baseName) {
+  const header = new Blob([
+    JSON.stringify({ format: MISTAKE_PACK_FORMAT, version: 1, subject: subjectName }).slice(0, -1),
+    ',"items":[',
+  ]);
+  const framingBytes = header.size + 2;
+  let chunks = [];
+  let bytes = framingBytes;
+
+  const finishPack = async () => {
+    const file = new File([header, ...chunks, ']}'], baseName + '.merror', { type: JSON_MIME });
+    await parseMistakePack(file);
+    return file;
+  };
+
   for (const [index, id] of ids.entries()) {
     const record = await db.mistakes.get(id);
     if (!record || record.subjectId !== subjectId) {
@@ -106,22 +116,66 @@ export async function buildMistakePackFile(db, { subjectId, subjectName, ids, on
     } catch (error) {
       throw new Error(`「${record.title || '未命名错题'}」无法导出：${error.message}`);
     }
-    const chunk = new Blob([index ? ',' : '', JSON.stringify(item)]);
-    bytes += chunk.size;
-    if (bytes > MISTAKE_PACK_MAX_BYTES) {
-      throw new Error('错题包超过 24 MB，请减少勾选数量后分批导出。');
+    const chunk = new Blob([JSON.stringify(item)]);
+    if (framingBytes + chunk.size > MISTAKE_PACK_MAX_BYTES) {
+      throw new Error(`「${item.title}」单题超过 24 MB，请缩小该题的图片后重试。`);
     }
-    chunks.push(chunk);
+    if (chunks.length === MISTAKE_PACK_MAX_ITEMS || (chunks.length && bytes + 1 + chunk.size > MISTAKE_PACK_MAX_BYTES)) {
+      yield await finishPack();
+      chunks = [];
+      bytes = framingBytes;
+    }
+    bytes += chunk.size + (chunks.length ? 1 : 0);
+    chunks.push(chunks.length ? new Blob([',', chunk]) : chunk);
     onProgress?.(index + 1);
   }
+
+  if (chunks.length) yield await finishPack();
+}
+
+export async function buildMistakePackDownload(db, options) {
+  const { subjectName, ids } = options;
+  if (!ids.length) throw new Error('请至少勾选一道错题');
 
   const subjectLabel = (subjectName || '错题本').replace(/[\\/:*?"<>|]/g, '_');
   const now = new Date();
   const date = [now.getFullYear(), now.getMonth() + 1, now.getDate()]
     .map(part => String(part).padStart(2, '0')).join('-');
-  const file = new File([...chunks, ']}'], `${subjectLabel}_错题_${ids.length}题_${date}.merror`, {
-    type: 'application/json;charset=utf-8',
+  const baseName = `${subjectLabel}_错题_${ids.length}题_${date}`;
+  const packs = buildMistakePacks(db, options, baseName);
+  const { value: first } = await packs.next();
+  const second = await packs.next();
+  if (second.done) return { file: first, count: 1 };
+
+  const chunks = [];
+  const zip = new Zip((error, data) => {
+    if (error) throw error;
+    if (data.length) chunks.push(new Blob([data]));
   });
-  await parseMistakePack(file);
-  return file;
+  let count = 0;
+  const numberWidth = Math.max(3, String(ids.length).length);
+  const append = async pack => {
+    count++;
+    const part = String(count).padStart(numberWidth, '0');
+    const entry = new ZipPassThrough(`${baseName}_第${part}包.merror`);
+    zip.add(entry);
+    for await (const bytes of pack.stream()) entry.push(bytes);
+    entry.push(new Uint8Array(0), true);
+  };
+
+  try {
+    await append(first);
+    await append(second.value);
+    for await (const pack of packs) await append(pack);
+    zip.end();
+    return {
+      file: new File(chunks, baseName + '.zip', { type: 'application/zip' }),
+      count,
+    };
+  } catch (error) {
+    zip.terminate();
+    throw error;
+  } finally {
+    await packs.return();
+  }
 }

@@ -2,8 +2,7 @@ import React, { useLayoutEffect, useRef, useState } from 'react';
 import { Download, Search, X } from 'lucide-react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from './db';
-import { buildMistakePackFile } from './mistakePackExport';
-import { MISTAKE_PACK_MAX_ITEMS } from './mistakePack';
+import { buildMistakePackDownload } from './mistakePackExport';
 import { normalizeSearchText } from './searchIndex';
 
 const PAGE_SIZE = 60;
@@ -39,7 +38,6 @@ export default function MistakePackExportDialog({ subjectId, subjectName, onClos
   const matches = (result?.cards || []).filter(card => terms.every(term => (card.searchText || '').includes(term)));
   const busy = progress !== null;
   const unselected = matches.filter(card => !selected.has(card.id));
-  const isFull = selected.size >= MISTAKE_PACK_MAX_ITEMS;
   const rangeStartIndex = rangeStartId === null ? -1 : matches.findIndex(card => card.id === rangeStartId);
 
   const updateSelection = (ids, checked) => {
@@ -49,7 +47,7 @@ export default function MistakePackExportDialog({ subjectId, subjectName, onClos
       const next = new Set(previous);
       for (const id of ids) {
         if (!checked) next.delete(id);
-        else if (next.size < MISTAKE_PACK_MAX_ITEMS) next.add(id);
+        else next.add(id);
       }
       return next;
     });
@@ -69,13 +67,6 @@ export default function MistakePackExportDialog({ subjectId, subjectName, onClos
     const first = Math.min(rangeStartIndex, index);
     const last = Math.max(rangeStartIndex, index);
     const ids = matches.slice(first, last + 1).map(card => card.id);
-    const additionalCount = ids.filter(cardId => !selected.has(cardId)).length;
-    if (selected.size + additionalCount > MISTAKE_PACK_MAX_ITEMS) {
-      setDownloadName('');
-      setError(`该区间会使已选错题超过 ${MISTAKE_PACK_MAX_ITEMS} 道，请选择更近的终点。`);
-      return;
-    }
-
     updateSelection(ids, true);
     setRangeStartId(null);
   };
@@ -92,7 +83,7 @@ export default function MistakePackExportDialog({ subjectId, subjectName, onClos
     setError('');
     setDownloadName('');
     try {
-      const file = await buildMistakePackFile(db, { subjectId, subjectName, ids, onProgress: setProgress });
+      const { file, count } = await buildMistakePackDownload(db, { subjectId, subjectName, ids, onProgress: setProgress });
       const url = URL.createObjectURL(file);
       const link = document.createElement('a');
       link.href = url;
@@ -101,7 +92,7 @@ export default function MistakePackExportDialog({ subjectId, subjectName, onClos
       link.click();
       link.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-      setDownloadName(file.name);
+      setDownloadName(count === 1 ? file.name : `${file.name}（含 ${count} 个 .merror 文件）`);
     } catch (error) {
       setError(error.message || '导出失败，请重试。');
     } finally {
@@ -117,7 +108,7 @@ export default function MistakePackExportDialog({ subjectId, subjectName, onClos
         <header className="flex shrink-0 items-start justify-between border-b border-gray-100 px-4 py-3 sm:px-5">
           <div className="min-w-0">
             <h2 id="mistake-export-title" className="text-lg font-bold">批量导出错题</h2>
-            <p className="truncate text-xs text-gray-500">{subjectName || '当前科目'} · 每包最多 {MISTAKE_PACK_MAX_ITEMS} 题 / 24 MB</p>
+            <p className="truncate text-xs text-gray-500">{subjectName || '当前科目'} · 超过单包容量时自动分包为 ZIP</p>
           </div>
           <button type="button" aria-label="关闭" onClick={onClose} disabled={busy}
             className="rounded-lg p-2 hover:bg-gray-100 disabled:opacity-50"><X size={20}/></button>
@@ -137,11 +128,10 @@ export default function MistakePackExportDialog({ subjectId, subjectName, onClos
               className="rounded-md px-2 py-1 font-semibold text-blue-700 hover:bg-blue-50 aria-pressed:bg-blue-100 disabled:opacity-40">
               区间选择
             </button>
-            <button type="button" disabled={busy || isFull || !unselected.length}
+            <button type="button" disabled={busy || !unselected.length}
               onClick={() => { updateSelection(unselected.map(card => card.id), true); setRangeStartId(null); }}
               className="py-1 font-semibold text-blue-700 disabled:opacity-40">
-              {unselected.length > MISTAKE_PACK_MAX_ITEMS - selected.size && !isFull
-                ? `勾选前 ${MISTAKE_PACK_MAX_ITEMS - selected.size} 题` : '全选搜索结果'}
+              全选搜索结果
             </button>
             <button type="button" disabled={busy || !selected.size}
               onClick={() => { setSelected(new Set()); setRangeStartId(null); setError(''); setDownloadName(''); }}
@@ -162,7 +152,7 @@ export default function MistakePackExportDialog({ subjectId, subjectName, onClos
           )}
           {matches.slice(0, visible).map((card, index) => (
             <label key={card.id} className={`flex cursor-pointer items-center gap-3 border-b border-gray-100 px-1 py-3 text-sm ${index === rangeStartIndex ? 'bg-blue-50' : 'hover:bg-gray-50'}`}>
-              <input type="checkbox" checked={selected.has(card.id)} disabled={busy || (isFull && !selected.has(card.id))}
+              <input type="checkbox" checked={selected.has(card.id)} disabled={busy}
                 onChange={event => selectCard(card.id, index, event.target.checked)} className="h-4 w-4 shrink-0 accent-blue-600"/>
               <span className="min-w-0 flex-1 break-words">{card.title}</span>
               {index === rangeStartIndex && <span className="shrink-0 text-xs font-semibold text-blue-700">起点</span>}
@@ -182,7 +172,7 @@ export default function MistakePackExportDialog({ subjectId, subjectName, onClos
             <span className="mr-auto text-sm font-semibold text-slate-700">已选 {selected.size} 题</span>
             <button type="button" disabled={busy || !selected.size || Boolean(result?.error)} onClick={download}
               className="flex items-center gap-2 rounded-lg bg-blue-600 px-3 py-2.5 text-sm font-bold text-white hover:bg-blue-700 disabled:opacity-50">
-              <Download size={16}/>{busy ? `打包中 ${progress}/${selected.size}` : '导出 .merror'}
+              <Download size={16}/>{busy ? `打包中 ${progress}/${selected.size}` : '导出错题包'}
             </button>
           </div>
         </footer>
