@@ -13,6 +13,8 @@ export default function MistakePackExportDialog({ subjectId, subjectName, onClos
   const [keyword, setKeyword] = useState('');
   const [visible, setVisible] = useState(PAGE_SIZE);
   const [selected, setSelected] = useState(new Set());
+  const [rangeMode, setRangeMode] = useState(false);
+  const [rangeStartId, setRangeStartId] = useState(null);
   const [progress, setProgress] = useState(null);
   const [error, setError] = useState('');
   const [downloadName, setDownloadName] = useState('');
@@ -38,6 +40,7 @@ export default function MistakePackExportDialog({ subjectId, subjectName, onClos
   const busy = progress !== null;
   const unselected = matches.filter(card => !selected.has(card.id));
   const isFull = selected.size >= MISTAKE_PACK_MAX_ITEMS;
+  const rangeStartIndex = rangeStartId === null ? -1 : matches.findIndex(card => card.id === rangeStartId);
 
   const updateSelection = (ids, checked) => {
     setError('');
@@ -50,6 +53,31 @@ export default function MistakePackExportDialog({ subjectId, subjectName, onClos
       }
       return next;
     });
+  };
+
+  const selectCard = (id, index, checked) => {
+    if (!rangeMode) {
+      updateSelection([id], checked);
+      return;
+    }
+    if (rangeStartIndex === -1) {
+      updateSelection([id], true);
+      setRangeStartId(id);
+      return;
+    }
+
+    const first = Math.min(rangeStartIndex, index);
+    const last = Math.max(rangeStartIndex, index);
+    const ids = matches.slice(first, last + 1).map(card => card.id);
+    const additionalCount = ids.filter(cardId => !selected.has(cardId)).length;
+    if (selected.size + additionalCount > MISTAKE_PACK_MAX_ITEMS) {
+      setDownloadName('');
+      setError(`该区间会使已选错题超过 ${MISTAKE_PACK_MAX_ITEMS} 道，请选择更近的终点。`);
+      return;
+    }
+
+    updateSelection(ids, true);
+    setRangeStartId(null);
   };
 
   const download = async () => {
@@ -99,21 +127,31 @@ export default function MistakePackExportDialog({ subjectId, subjectName, onClos
           <label className="flex items-center gap-2 rounded-lg border border-gray-200 px-3 text-gray-500 focus-within:border-blue-500">
             <Search size={16} aria-hidden="true"/>
             <input aria-label="搜索错题" placeholder="搜索标题、题干或解析" value={keyword} disabled={busy}
-              onChange={event => { setKeyword(event.target.value); setVisible(PAGE_SIZE); }}
+              onChange={event => { setKeyword(event.target.value); setVisible(PAGE_SIZE); setRangeStartId(null); setError(''); }}
               className="min-w-0 flex-1 bg-transparent py-2.5 text-sm text-slate-800 outline-none"/>
           </label>
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
             <span className="mr-auto text-gray-500">{result && !result.error ? `共 ${matches.length} 题` : ''}</span>
+            <button type="button" disabled={busy || !matches.length} aria-pressed={rangeMode}
+              onClick={() => { setRangeMode(value => !value); setRangeStartId(null); setError(''); }}
+              className="rounded-md px-2 py-1 font-semibold text-blue-700 hover:bg-blue-50 aria-pressed:bg-blue-100 disabled:opacity-40">
+              区间选择
+            </button>
             <button type="button" disabled={busy || isFull || !unselected.length}
-              onClick={() => updateSelection(unselected.map(card => card.id), true)}
+              onClick={() => { updateSelection(unselected.map(card => card.id), true); setRangeStartId(null); }}
               className="py-1 font-semibold text-blue-700 disabled:opacity-40">
               {unselected.length > MISTAKE_PACK_MAX_ITEMS - selected.size && !isFull
                 ? `勾选前 ${MISTAKE_PACK_MAX_ITEMS - selected.size} 题` : '全选搜索结果'}
             </button>
             <button type="button" disabled={busy || !selected.size}
-              onClick={() => { setSelected(new Set()); setError(''); setDownloadName(''); }}
+              onClick={() => { setSelected(new Set()); setRangeStartId(null); setError(''); setDownloadName(''); }}
               className="py-1 font-semibold text-gray-600 disabled:opacity-40">清空选择</button>
           </div>
+          {rangeMode && (
+            <p role="status" className="text-xs text-blue-700">
+              {rangeStartIndex === -1 ? '请选择区间起点' : '已标记起点，请选择区间终点'}
+            </p>
+          )}
         </div>
 
         <div className="min-h-20 flex-1 overflow-y-auto px-4 pb-2 sm:px-5">
@@ -122,11 +160,12 @@ export default function MistakePackExportDialog({ subjectId, subjectName, onClos
           {result && !result.error && !matches.length && (
             <p className="py-4 text-sm text-gray-500">{terms.length ? '没有符合搜索条件的错题。' : '当前科目没有可勾选的错题。'}</p>
           )}
-          {matches.slice(0, visible).map(card => (
-            <label key={card.id} className="flex cursor-pointer items-center gap-3 border-b border-gray-100 px-1 py-3 text-sm hover:bg-gray-50">
+          {matches.slice(0, visible).map((card, index) => (
+            <label key={card.id} className={`flex cursor-pointer items-center gap-3 border-b border-gray-100 px-1 py-3 text-sm ${index === rangeStartIndex ? 'bg-blue-50' : 'hover:bg-gray-50'}`}>
               <input type="checkbox" checked={selected.has(card.id)} disabled={busy || (isFull && !selected.has(card.id))}
-                onChange={event => updateSelection([card.id], event.target.checked)} className="h-4 w-4 shrink-0 accent-blue-600"/>
+                onChange={event => selectCard(card.id, index, event.target.checked)} className="h-4 w-4 shrink-0 accent-blue-600"/>
               <span className="min-w-0 flex-1 break-words">{card.title}</span>
+              {index === rangeStartIndex && <span className="shrink-0 text-xs font-semibold text-blue-700">起点</span>}
               <span className="shrink-0 text-xs text-gray-500">{new Date(card.createdAtMs).toLocaleDateString('zh-CN')}</span>
             </label>
           ))}
