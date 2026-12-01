@@ -1,14 +1,12 @@
 import React, { useState, useMemo, useEffect, useRef, useId, useLayoutEffect, useCallback } from 'react';
 import { createPortal } from 'react-dom';
-import Dexie from 'dexie';
-import { LIST_CONTEXT_EVENT, readMistakeListState, writeMistakeListState, notifyListContextChanged, clearMistakeNavigationState } from './mistakeListState';
+import { LIST_CONTEXT_EVENT, readMistakeListState, writeMistakeListState, notifyListContextChanged } from './mistakeListState';
 import { toggleNextRound, toggleMastered as toggleReviewMastered } from './reviewRoundsPatch';
 import { db } from './db';
 import { getStoredQuestionImages } from './mistakePackImages';
 import ImmersiveNoteReader from './ImmersiveNoteReader';
 import NoteOutlineMenu from './NoteOutlineMenu';
-import { exportCompleteBackup, restoreCompleteBackup } from './fullBackup';
-import { addFirstRoundMember, migrateLegacyFirstRoundMembership } from './firstRoundMembership';
+import { addFirstRoundMember } from './firstRoundMembership';
 import {
   MISTAKE_PAGE_SIZE,
   isMistakeListReversed,
@@ -46,6 +44,7 @@ import 'katex/dist/katex.min.css';
 import { exportMistakesForAI } from './aiExport';
 import AiExportDialog from './AiExportDialog';
 import MistakeImportDialog from './MistakeImportDialog';
+import MistakePackExportDialog from './MistakePackExportDialog';
 import ListScrollHandle from './ListScrollHandle';
 import MistakeListSearch from './MistakeListSearch';
 import {
@@ -157,8 +156,7 @@ const cloneNodeRecursive = async (nodeId, newParentId) => {
 function App() {
   const [activeTab, setActiveTab] = useState('mistakes'); 
   const [aiExportProgress, setAiExportProgress] = useState(null);
-  const [backupBusy, setBackupBusy] = useState(false);
-  const [backupProgress, setBackupProgress] = useState(null);
+  const [showMistakeExportDialog, setShowMistakeExportDialog] = useState(false);
   const [showAiExportDialog, setShowAiExportDialog] = useState(false);
   const [showMistakeImportDialog, setShowMistakeImportDialog] = useState(false);
   const [importRefreshCounter, setImportRefreshCounter] = useState(0);
@@ -270,406 +268,6 @@ setActiveSubjectId(id); // 自动切换到新科目
     }
   };
 
-  // [新增] 导出备份数据
- // 流式全量备份：不把所有带图错题在内存中拼成一个大 Blob。
- const handleExport = async () => {
-   if (backupBusy) return;
-   setBackupBusy(true);
-   setBackupProgress({ stage: 'preparing', completed: 0, total: 0 });
-   try {
-     const result = await exportCompleteBackup(db, setBackupProgress);
-     alert('✅ 完整备份数据已发送至下载：' + result.filename + '\n'
-       + '错题：' + result.counts.mistakes + ' 条\n'
-       + '笔记：' + result.counts.notes + ' 条\n'
-       + '轮次题目：' + result.counts.reviewRoundItems + ' 条\n'
-       + '包括题目截图、解析图片、图文笔记和复盘记录。请到系统下载文件夹确认文件已保存。');
-   } catch (error) {
-     if (error?.name !== 'AbortError') {
-       console.error('完整备份导出失败', error);
-       alert('❌ 完整备份导出失败：' + (error?.message || error)
-         + '\n现有错题与复盘记录未被修改。请检查下载权限和设备剩余空间。');
-     }
-   } finally {
-     setBackupProgress(null);
-     setBackupBusy(false);
-   }
- };
-
-// 逐行读取 .mathbackup 文件
-const readNdjsonBackup = async (file, onLineObject) => {
-  const reader = file.stream().getReader();
-  const decoder = new TextDecoder('utf-8');
-
-  let buffer = '';
-  let lineNo = 0;
-
-  while (true) {
-    const read = reader.read();
-    // 只在等待文件 I/O 时维持事务，不把数据库写入包进 waitFor（会相互等待）。
-    const { value, done } = await (Dexie.currentTransaction ? Dexie.waitFor(read) : read);
-
-    if (done) break;
-
-    buffer += decoder.decode(value, { stream: true });
-
-    const lines = buffer.split(/\r?\n/);
-    buffer = lines.pop() || '';
-
-    for (const line of lines) {
-      const text = line.trim();
-      if (!text) continue;
-
-      lineNo += 1;
-
-      let obj;
-      try {
-        obj = JSON.parse(text);
-      } catch (e) {
-        throw new Error(`第 ${lineNo} 行解析失败，备份文件可能损坏`);
-      }
-
-      await onLineObject(obj, lineNo);
-    }
-  }
-
-  buffer += decoder.decode();
-
-  if (buffer.trim()) {
-    lineNo += 1;
-
-    let obj;
-    try {
-      obj = JSON.parse(buffer.trim());
-    } catch (e) {
-      throw new Error(`第 ${lineNo} 行解析失败，备份文件可能损坏`);
-    }
-
-    await onLineObject(obj, lineNo);
-  }
-
-  return lineNo;
-};
-
-// JSON 将 Date 转成字符串；只恢复约定的日期字段，不改题面和笔记正文。
-const reviveImportedRecord = record => {
-  const revived = { ...record };
-  for (const key of ['createdAt', 'updatedAt', 'decidedAt', 'removedAt']) {
-    const value = revived[key];
-    if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(value)) {
-      const date = new Date(value);
-      if (!Number.isNaN(date.getTime())) revived[key] = date;
-    }
-  }
-  if (Array.isArray(revived.relatedQuestions)) revived.relatedQuestions = revived.relatedQuestions.map(reviveImportedRecord);
-  return revived;
-};
-
-// 导入旧版小 JSON 备份
-const importOldJsonBackup = async (file) => {
-  const text = await file.text();
-  const backup = JSON.parse(text);
-
-  if (!backup.data || !backup.data.mistakes) {
-    throw new Error('旧版 JSON 备份格式错误或数据损坏');
-  }
-
-  const importedMistakes = (backup.data.mistakes || []).map(reviveImportedRecord);
-  const importedNotes = (backup.data.notes || []).map(reviveImportedRecord);
-  const importedSubjects = backup.data.subjects || [];
-  const importedRoundItems = (backup.data.reviewRoundItems || []).map(reviveImportedRecord);
-  const importedRoundExclusions = (backup.data.reviewRoundExclusions || []).map(reviveImportedRecord);
-  const membershipIsExplicit = backup.firstRoundMembershipExplicit === true
-    || backup.data.firstRoundMembershipExplicit === true;
-
-  await db.transaction(
-    'rw',
-    db.mistakes,
-    db.notes,
-    db.subjects,
-    db.mistakeCards,
-    db.reviewRoundItems,
-    db.reviewRoundExclusions,
-    async () => {
-    await db.mistakes.clear();
-    await db.notes.clear();
-    await db.subjects.clear();
-    await db.mistakeCards.clear();
-    await db.reviewRoundItems.clear();
-    await db.reviewRoundExclusions.clear();
-
-    if (importedSubjects.length > 0) {
-      await db.subjects.bulkPut(importedSubjects);
-    } else {
-      await db.subjects.bulkAdd([{ name: '数学' }, { name: '408' }]);
-    }
-    const subjects = await db.subjects.toArray();
-    const normalizeSubject = record => subjects.find(subject => String(subject.id) === String(record.subjectId))?.id || subjects[0].id;
-    const normalizedMistakes = importedMistakes.map(record => ({ ...record, subjectId: normalizeSubject(record) }));
-    if (normalizedMistakes.length > 0) {
-      await db.mistakes.bulkPut(normalizedMistakes);
-      await db.mistakeCards.bulkPut(normalizedMistakes.map(buildMistakeCard));
-    }
-    if (importedNotes.length > 0) await db.notes.bulkPut(importedNotes);
-
-    if (importedRoundItems.length > 0) {
-      await db.reviewRoundItems.bulkPut(importedRoundItems.map(record => ({ ...record, subjectId: normalizeSubject(record) })));
-    }
-
-    if (importedRoundExclusions.length > 0) {
-      await db.reviewRoundExclusions.bulkPut(importedRoundExclusions.map(record => ({ ...record, subjectId: normalizeSubject(record) })));
-    }
-    // 旧备份第一轮并没有成员记录，按“所有原题-历史移出项”还原一次，然后销毁旧隐藏标记。
-    // 新版备份已经显式记录第一轮成员，不能自动补题，否则会复活真正移出的题。
-    if (!membershipIsExplicit) await migrateLegacyFirstRoundMembership(db);
-  });
-
-  return {
-    mistakes: importedMistakes.length,
-    relatedQuestions: importedMistakes.reduce((sum, item) => sum + (Array.isArray(item.relatedQuestions) ? item.relatedQuestions.length : 0), 0),
-    notes: importedNotes.length,
-    subjects: importedSubjects.length || 2,
-    reviewRoundItems: importedRoundItems.length,
-    reviewRoundExclusions: importedRoundExclusions.length
-  };
-};
-
-// 导入新版 .mathbackup 备份
-const importNdjsonBackup = async (file) => {
-  let meta = null;
-
-  const counts = {
-    mistakes: 0,
-    relatedQuestions: 0,
-    notes: 0,
-    subjects: 0,
-    reviewRoundItems: 0,
-    reviewRoundExclusions: 0
-  };
-
-  // 第一遍：只校验文件，不清空数据库
-  await readNdjsonBackup(file, async (obj, lineNo) => {
-    if (lineNo === 1) {
-      if (obj.format !== 'MathNotebookBackupNDJSON') {
-        throw new Error('不是有效的新版 .mathbackup 备份文件');
-      }
-
-      meta = obj;
-      return;
-    }
-
-    if (![
-      'mistakes',
-      'notes',
-      'subjects',
-      'reviewRoundItems',
-      'reviewRoundExclusions'
-    ].includes(obj.table)) {
-      throw new Error(`第 ${lineNo} 行表名错误：${obj.table}`);
-    }
-
-    if (!obj.record || typeof obj.record !== 'object') {
-      throw new Error(`第 ${lineNo} 行记录格式错误`);
-    }
-
-    counts[obj.table] += 1;
-    if (obj.table === 'mistakes') {
-      counts.relatedQuestions += Array.isArray(obj.record.relatedQuestions) ? obj.record.relatedQuestions.length : 0;
-    }
-  });
-
-  if (!meta) {
-    throw new Error('备份文件缺少元信息');
-  }
-
-  if (meta.counts) {
-    for (const table of ['mistakes', 'notes', 'subjects', 'reviewRoundItems', 'reviewRoundExclusions']) {
-      if (Number.isInteger(meta.counts[table]) && meta.counts[table] !== counts[table]) {
-        throw new Error(`备份中的 ${table} 数量不完整，未修改原数据`);
-      }
-    }
-  }
-
-  // 文件读取不能让 IndexedDB 事务提前结束；任何失败都会回滚，包括旧数据的清空。
-  await db.transaction('rw', db.mistakes, db.notes, db.subjects, db.mistakeCards, db.reviewRoundItems, db.reviewRoundExclusions, async () => {
-    // 第二遍：确认文件可读后，再覆盖写入
-    await db.mistakes.clear();
-    await db.notes.clear();
-    await db.subjects.clear();
-    await db.mistakeCards.clear();
-    await db.reviewRoundItems.clear();
-    await db.reviewRoundExclusions.clear();
-
-    const batches = {
-      mistakes: [],
-      notes: [],
-      subjects: [],
-      reviewRoundItems: [],
-      reviewRoundExclusions: []
-    };
-
-    const BATCH_SIZE = 20;
-
-    const flushSubjects = async () => {
-      if (batches.subjects.length === 0) return;
-      await db.subjects.bulkPut(batches.subjects);
-      batches.subjects = [];
-    };
-
-    const flushNotes = async () => {
-      if (batches.notes.length === 0) return;
-      await db.notes.bulkPut(batches.notes);
-      batches.notes = [];
-    };
-
-    const flushMistakes = async () => {
-      if (batches.mistakes.length === 0) return;
-
-      await db.mistakes.bulkPut(batches.mistakes);
-      await db.mistakeCards.bulkPut(batches.mistakes.map(buildMistakeCard));
-
-      batches.mistakes = [];
-    };
-
-    const flushRoundItems = async () => {
-      if (batches.reviewRoundItems.length === 0) return;
-      await db.reviewRoundItems.bulkPut(batches.reviewRoundItems);
-      batches.reviewRoundItems = [];
-    };
-
-    const flushRoundExclusions = async () => {
-      if (batches.reviewRoundExclusions.length === 0) return;
-      await db.reviewRoundExclusions.bulkPut(batches.reviewRoundExclusions);
-      batches.reviewRoundExclusions = [];
-    };
-
-    await readNdjsonBackup(file, async (obj, lineNo) => {
-      if (lineNo === 1) return;
-      obj.record = reviveImportedRecord(obj.record);
-
-      if (obj.table === 'subjects') {
-        batches.subjects.push(obj.record);
-
-        if (batches.subjects.length >= BATCH_SIZE) {
-          await flushSubjects();
-        }
-      }
-
-      if (obj.table === 'notes') {
-        batches.notes.push(obj.record);
-
-        if (batches.notes.length >= BATCH_SIZE) {
-          await flushNotes();
-        }
-      }
-
-      if (obj.table === 'mistakes') {
-        batches.mistakes.push(obj.record);
-
-        if (batches.mistakes.length >= BATCH_SIZE) {
-          await flushMistakes();
-        }
-      }
-
-      if (obj.table === 'reviewRoundItems') {
-        batches.reviewRoundItems.push(obj.record);
-
-        if (batches.reviewRoundItems.length >= BATCH_SIZE) {
-          await flushRoundItems();
-        }
-      }
-
-      if (obj.table === 'reviewRoundExclusions') {
-        batches.reviewRoundExclusions.push(obj.record);
-
-        if (batches.reviewRoundExclusions.length >= BATCH_SIZE) {
-          await flushRoundExclusions();
-        }
-      }
-    });
-
-    await flushSubjects();
-    await flushNotes();
-    await flushMistakes();
-    await flushRoundItems();
-    await flushRoundExclusions();
-
-    if (await db.subjects.count() === 0) {
-      const mathId = await db.subjects.add({ name: '数学' });
-      await db.subjects.add({ name: '408' });
-      await db.mistakes.toCollection().modify({ subjectId: mathId });
-      await db.reviewRoundItems.toCollection().modify({ subjectId: mathId });
-      await db.reviewRoundExclusions.toCollection().modify({ subjectId: mathId });
-      let offset = 0;
-      while (true) {
-        const records = await db.mistakes.orderBy(':id').offset(offset).limit(BATCH_SIZE).toArray();
-        if (!records.length) break;
-        await db.mistakeCards.bulkPut(records.map(buildMistakeCard));
-        offset += records.length;
-      }
-      counts.subjects = 2;
-    }
-    if (meta.firstRoundMembershipExplicit !== true) {
-      await migrateLegacyFirstRoundMembership(db);
-    }
-  });
-
-  return counts;
-};
-
-// [增强版] 导入：兼容新版 .mathbackup 和旧版小 JSON
-const handleImport = async (e) => {
-  const file = e.target.files[0];
-  if (!file) return;
-
-  if (!confirm('⚠️ 警告：导入将【清空并覆盖】当前所有数据！\n\n确定要继续吗？建议先导出当前数据作为备份。')) {
-    e.target.value = '';
-    return;
-  }
-
-  try {
-    const firstText = await file.slice(0, 4096).text();
-    const firstLine = firstText.split(/\r?\n/)[0]?.trim();
-
-    let firstObj;
-    try { firstObj = JSON.parse(firstLine); } catch { /* 多行旧 JSON 的第一行不是完整对象。 */ }
-    setBackupBusy(true);
-    setBackupProgress({ stage: 'validate', completed: 0, total: file.size });
-    const result = firstObj?.format === 'MathNotebookBackupNDJSON'
-      ? await restoreCompleteBackup(db, file, setBackupProgress)
-      : await importOldJsonBackup(file);
-    const imported = result.counts || result;
-    clearMistakeNavigationState();
-    // Restore per-subject selected round, list order and saved learning position
-    // only after the full database has been successfully committed.
-    if (result.settings && typeof result.settings === 'object') {
-      for (const [key, value] of Object.entries(result.settings)) {
-        if (key.startsWith('mathNotebook.') && typeof value === 'string') {
-          try { localStorage.setItem(key, value); } catch { /* storage blocked */ }
-        }
-      }
-    }
-
-    alert(
-      `✅ 数据导入成功！页面将自动刷新。\n\n` +
-      `错题：${imported.mistakes} 条\n` +
-      `题目图片与解析：已随题目一并恢复\n` +
-      `笔记：${imported.notes} 条\n` +
-      `科目：${imported.subjects} 个\n` +
-      `轮次题目：${imported.reviewRoundItems || 0} 条\n` +
-      `本轮移出记录：${imported.reviewRoundExclusions || 0} 条`
-    );
-
-    window.location.reload();
-  } catch (error) {
-    console.error(error);
-    alert('❌ 导入失败: ' + error.message);
-  } finally {
-    setBackupProgress(null);
-    setBackupBusy(false);
-    e.target.value = '';
-  }
-};
-
   const toggleFullScreen = () => {
     if (!document.fullscreenElement) {
       document.documentElement.requestFullscreen().catch(e => console.log(e));
@@ -717,7 +315,6 @@ const handleImport = async (e) => {
           </h1>
         )}
 
-        {/* [新增] 右侧功能区：导出、导入、全屏 */}
         <div className="flex items-center gap-1">
           {activeTab === 'mistakes' && mistakeView !== 'list' && (
   <button
@@ -778,21 +375,12 @@ const handleImport = async (e) => {
               className="px-2 py-2 rounded-full bg-amber-50 text-amber-800 shrink-0 text-xs font-semibold"
               title="错题列表加载异常时检查、修复轻量索引（不删除原题）">数据修复</button>
           )}
-          <button onClick={handleExport} disabled={backupBusy} className="p-2 hover:bg-gray-100 rounded-full text-gray-500 shrink-0 disabled:opacity-40" title="流式导出所有科目、错题图片、解析和图文笔记为可恢复的 .mathbackup">
-            <Download size={20} />
-          </button>
-
-          <label className={cn("p-2 hover:bg-gray-100 rounded-full text-gray-500 shrink-0 cursor-pointer", backupBusy && "opacity-40 pointer-events-none")} title="选择 .mathbackup 一键导入完整数据库">
-            <UploadCloud size={20} />
-            {/* 隐藏的文件输入框，选中文件后立即触发 handleImport */}
-           <input type="file" accept=".json,.mathbackup,application/json" onChange={handleImport} className="hidden" />
-          </label>
-
-          {backupProgress && (
-            <span role="status" aria-live="polite" className="max-w-40 truncate text-[11px] font-semibold text-blue-700">
-              {backupProgress.stage === 'commit' ? '恢复中' : backupProgress.stage === 'validate' ? '验证中' : backupProgress.stage === 'ready' ? '下载收尾' : '备份中'}
-              {' '} {backupProgress.total ? Math.min(100, Math.floor(100 * backupProgress.completed / backupProgress.total)) : 0}%
-            </span>
+          {activeTab === 'mistakes' && mistakeView === 'list' && (
+            <button type="button" onClick={() => setShowMistakeExportDialog(true)}
+              disabled={!activeSubjectId} aria-label="批量导出" title="勾选错题并导出 .merror 错题包"
+              className="px-2 py-2 bg-blue-50 hover:bg-blue-100 rounded-full text-blue-700 shrink-0 flex items-center gap-1 text-xs font-bold disabled:opacity-50">
+              <Download size={17}/><span className="hidden min-[400px]:inline">批量导出</span>
+            </button>
           )}
           <div className="w-[1px] h-4 bg-gray-200 mx-1"></div>
 
@@ -810,7 +398,6 @@ const handleImport = async (e) => {
               : indexHealth.manual
                 ? '可以检查并修复轻量搜索索引；这个操作不删除原题和个人复盘。'
                 : `发现错题 ${indexHealth.mistakeCount} 条、索引 ${indexHealth.cardCount} 条，可能导致列表缺失或加载异常。`}
-            请先点上方的下载按钮备份，再尝试修复。
           </span>
           <button type="button" onClick={handleRepairIndex} disabled={indexRepairBusy}
             className="rounded-lg bg-amber-200 px-3 py-1.5 font-bold disabled:opacity-50">
@@ -853,6 +440,14 @@ const handleImport = async (e) => {
       {showMistakeImportDialog && (
         <MistakeImportDialog subjectId={activeSubjectId} subjectName={subjects.find(s => String(s.id) === String(activeSubjectId))?.name || ''}
           onClose={() => setShowMistakeImportDialog(false)} onImported={() => { writeMistakeListState(activeSubjectId, 1, { keyword: '', visibleLimit: MISTAKE_PAGE_SIZE, scrollTop: 0, anchorId: null, anchorOffset: 0 }); setSelectedReviewRound(activeSubjectId, 1); setImportRefreshCounter(n => n + 1); setActiveTab('mistakes'); setMistakeView('list'); }} />
+      )}
+      {showMistakeExportDialog && (
+        <MistakePackExportDialog
+          key={activeSubjectId}
+          subjectId={activeSubjectId}
+          subjectName={subjects.find(subject => subject.id === activeSubjectId)?.name || ''}
+          onClose={() => setShowMistakeExportDialog(false)}
+        />
       )}
       {showAiExportDialog && (
         <AiExportDialog

@@ -4,8 +4,9 @@ import { addFirstRoundMember } from './firstRoundMembership';
 import { getImportedQuestionImages, getStoredQuestionImages } from './mistakePackImages';
 
 export const MISTAKE_PACK_FORMAT = 'MathNotebookMistakePack';
-const MIME = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
-const MAX_FILE = 24 * 1024 * 1024;
+export const MISTAKE_PACK_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+export const MISTAKE_PACK_MAX_BYTES = 24 * 1024 * 1024;
+export const MISTAKE_PACK_MAX_ITEMS = 120;
 const MAX_IMAGE = 8 * 1024 * 1024;
 
 function nonempty(value, field, max = 200000) {
@@ -20,7 +21,7 @@ function parseAssets(assets = [], context) {
   const result = {};
   for (const asset of assets) {
     if (!asset || typeof asset.id !== 'string' || !/^[\w-]{1,64}$/.test(asset.id)
-      || !MIME.has(asset.mime) || typeof asset.base64 !== 'string'
+      || !MISTAKE_PACK_IMAGE_TYPES.has(asset.mime) || typeof asset.base64 !== 'string'
       || !/^[A-Za-z0-9+/]*={0,2}$/.test(asset.base64)
       || asset.base64.length % 4 !== 0
       || asset.base64.length > Math.ceil(MAX_IMAGE / 3) * 4
@@ -42,13 +43,13 @@ function verifyReferences(markdown, assets, label) {
 
 export async function parseMistakePack(file) {
   if (!file || !/\.merror$|\.json$/i.test(file.name)) throw new Error('请选择 .merror 或 .json 格式的错题包');
-  if (file.size > MAX_FILE) throw new Error('文件不能超过24 MB');
+  if (file.size > MISTAKE_PACK_MAX_BYTES) throw new Error('文件不能超过24 MB');
   let data;
   try { data = JSON.parse(await file.text()); } catch { throw new Error('文件不是有效的UTF-8 JSON'); }
   if (data?.format !== MISTAKE_PACK_FORMAT || data?.version !== 1 || !Array.isArray(data.items)) {
     throw new Error('不是 MathNotebookMistakePack v1 错题包；请勿选用整库备份或 .knote');
   }
-  if (!data.items.length || data.items.length > 120) throw new Error('单次只支持1~120道错题');
+  if (!data.items.length || data.items.length > MISTAKE_PACK_MAX_ITEMS) throw new Error('单次只支持1~120道错题');
   const keys = new Set();
   const items = data.items.map((raw, index) => {
     if (!raw || typeof raw !== 'object') throw new Error('第' + (index + 1) + '题结构不正确');
