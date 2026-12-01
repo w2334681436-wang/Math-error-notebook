@@ -19,46 +19,103 @@ function exportOrigin() {
   return origin;
 }
 
-async function packImage(id, url) {
-  const image = /^data:(image\/[\w.+-]+);base64,([\s\S]+)$/i.exec(url);
-  if (!image) throw new Error('有一张本地图片无法读取');
+class MistakeImageExportError extends Error {
+  constructor(assetKey, position, message) {
+    super(`${position}${message}`);
+    this.assetKey = assetKey;
+    this.position = position;
+  }
+}
 
-  let mime = image[1].toLowerCase();
-  let base64 = image[2].replace(/\s/g, '');
-  if (mime === 'image/jpg') mime = 'image/jpeg';
-  if (!MISTAKE_PACK_IMAGE_TYPES.has(mime)) {
+function readDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function packImage(id, source) {
+  let url = typeof source === 'string' ? source.trim() : '';
+  let objectUrl;
+  try {
+    let blob = source instanceof Blob ? source : null;
+    if (!blob && !/^data:/i.test(url)) {
+      const address = new URL(url, document.baseURI);
+      if (!url || !['http:', 'https:', 'blob:'].includes(address.protocol)) {
+        throw new Error('的图片地址无效');
+      }
+      let response;
+      try {
+        response = await fetch(address, { signal: AbortSignal.timeout(15000) });
+      } catch {
+        throw new Error('的原图无法读取，可能是图源限制了跨域读取，或图片链接已失效');
+      }
+      if (!response.ok) throw new Error(`的原图无法读取（HTTP ${response.status}）`);
+      blob = await response.blob();
+    }
+
+    if (blob) {
+      objectUrl = URL.createObjectURL(blob);
+      url = objectUrl;
+    }
     const element = new Image();
     element.src = url;
-    await element.decode();
+    try {
+      await element.decode();
+    } catch {
+      throw new Error('的图片无法解码');
+    }
+
+    const data = blob ? await readDataUrl(blob) : url;
+    const encoded = /^data:(image\/[\w.+-]+)(?:;[^;,]+)*;base64,([\s\S]+)$/i.exec(data);
+    const mime = encoded?.[1].toLowerCase().replace(/^image\/jpg$/, 'image/jpeg');
+    if (MISTAKE_PACK_IMAGE_TYPES.has(mime)) {
+      // Keep original bytes for supported images, including animated GIFs.
+      const base64 = decodeURIComponent(encoded[2]).replace(/\s/g, '');
+      return { id, mime, base64: base64.padEnd(Math.ceil(base64.length / 4) * 4, '=') };
+    }
+
     const canvas = document.createElement('canvas');
     canvas.width = element.naturalWidth;
     canvas.height = element.naturalHeight;
     canvas.getContext('2d').drawImage(element, 0, 0);
-    mime = 'image/png';
-    base64 = canvas.toDataURL(mime).split(',')[1];
-    if (!base64) throw new Error('有一张图片无法转换为错题包支持的格式');
+    const base64 = canvas.toDataURL('image/png').split(',')[1];
+    if (!base64) throw new Error('的图片无法转换为 PNG');
+    return { id, mime: 'image/png', base64 };
+  } finally {
+    if (objectUrl) URL.revokeObjectURL(objectUrl);
   }
-  return { id, mime, base64 };
 }
 
-async function packImages(storedAssets, extraImages, prefix) {
+async function packImages(storedAssets, extraImages, prefix, recordId, replacements) {
+  const position = prefix === 'question-' ? '题图' : '解析图';
+  const encode = async (id, url, key, label) => {
+    const assetKey = `${recordId}:${prefix}${key}`;
+    try {
+      return await packImage(id, replacements?.get(assetKey) ?? url);
+    } catch (error) {
+      throw new MistakeImageExportError(assetKey, label, error.message);
+    }
+  };
   const assets = [];
   const idsByUrl = new Map();
   for (const [id, url] of Object.entries(storedAssets || {})) {
-    assets.push(await packImage(id, url));
+    assets.push(await encode(id, url, `asset:${id}`, `${position}附件 ${id}`));
     if (!idsByUrl.has(url)) idsByUrl.set(url, id);
   }
 
   let nextId = 1;
   const ids = new Set(assets.map(asset => asset.id));
   const extraIds = [];
-  for (const url of extraImages) {
+  for (const [index, url] of extraImages.entries()) {
     let id = idsByUrl.get(url);
     if (!id) {
       do {
         id = prefix + nextId++;
       } while (ids.has(id));
-      assets.push(await packImage(id, url));
+      assets.push(await encode(id, url, `image:${index}`, `第 ${index + 1} 张${position}`));
       ids.add(id);
       idsByUrl.set(url, id);
     }
@@ -67,12 +124,12 @@ async function packImages(storedAssets, extraImages, prefix) {
   return { assets, extraIds };
 }
 
-async function packMistake(record) {
+async function packMistake(record, replacements) {
   const importPrefix = MISTAKE_PACK_FORMAT + ':';
   const importedId = record.importKey?.startsWith(importPrefix) ? record.importKey.slice(importPrefix.length) : '';
-  const question = await packImages(record.questionAssets, getStoredQuestionImages(record), 'question-');
+  const question = await packImages(record.questionAssets, getStoredQuestionImages(record), 'question-', record.id, replacements);
   const analysisImages = record.analysisImages?.length ? record.analysisImages : [record.analysisImg].filter(Boolean);
-  const analysis = await packImages(record.analysisAssets, analysisImages, 'analysis-');
+  const analysis = await packImages(record.analysisAssets, analysisImages, 'analysis-', record.id, replacements);
   const analysisImagesMarkdown = analysis.extraIds.map((id, index) => `![解析图片 ${index + 1}](note-asset:${id})`);
 
   return {
@@ -90,7 +147,7 @@ async function packMistake(record) {
 
 const JSON_MIME = 'application/json;charset=utf-8';
 
-async function* buildMistakePacks(db, { subjectId, subjectName, ids, onProgress }, baseName) {
+async function* buildMistakePacks(db, { subjectId, subjectName, ids, onProgress, replacements }, baseName) {
   const header = new Blob([
     JSON.stringify({ format: MISTAKE_PACK_FORMAT, version: 1, subject: subjectName }).slice(0, -1),
     ',"items":[',
@@ -112,9 +169,14 @@ async function* buildMistakePacks(db, { subjectId, subjectName, ids, onProgress 
     }
     let item;
     try {
-      item = await packMistake(record);
+      item = await packMistake(record, replacements);
     } catch (error) {
-      throw new Error(`「${record.title || '未命名错题'}」无法导出：${error.message}`);
+      const message = `「${record.title || '未命名错题'}」无法导出：${error.message}`;
+      if (error instanceof MistakeImageExportError) {
+        error.message = message;
+        throw error;
+      }
+      throw new Error(message);
     }
     const chunk = new Blob([JSON.stringify(item)]);
     if (framingBytes + chunk.size > MISTAKE_PACK_MAX_BYTES) {

@@ -9,6 +9,7 @@ const PAGE_SIZE = 60;
 
 export default function MistakePackExportDialog({ subjectId, subjectName, onClose }) {
   const dialogRef = useRef(null);
+  const replacementImages = useRef(new Map());
   const [keyword, setKeyword] = useState('');
   const [visible, setVisible] = useState(PAGE_SIZE);
   const [selected, setSelected] = useState(new Set());
@@ -16,6 +17,7 @@ export default function MistakePackExportDialog({ subjectId, subjectName, onClos
   const [rangeStartId, setRangeStartId] = useState(null);
   const [progress, setProgress] = useState(null);
   const [error, setError] = useState('');
+  const [imageIssue, setImageIssue] = useState(null);
   const [downloadName, setDownloadName] = useState('');
   const result = useLiveQuery(async () => {
     try {
@@ -71,19 +73,24 @@ export default function MistakePackExportDialog({ subjectId, subjectName, onClos
     setRangeStartId(null);
   };
 
-  const download = async () => {
+  const download = async (replacement) => {
     if (!selected.size || busy) return;
     // Import shows the last item first. Keep the export list order on re-import.
     const ids = result.cards.filter(card => selected.has(card.id)).map(card => card.id).reverse();
     if (ids.length !== selected.size) {
+      setImageIssue(null);
       setError('部分已选错题已从列表移除，请清空选择后重新勾选。');
       return;
     }
+    if (replacement && imageIssue) replacementImages.current.set(imageIssue.assetKey, replacement);
     setProgress(0);
+    setImageIssue(null);
     setError('');
     setDownloadName('');
     try {
-      const { file, count } = await buildMistakePackDownload(db, { subjectId, subjectName, ids, onProgress: setProgress });
+      const { file, count } = await buildMistakePackDownload(db, {
+        subjectId, subjectName, ids, onProgress: setProgress, replacements: replacementImages.current,
+      });
       const url = URL.createObjectURL(file);
       const link = document.createElement('a');
       link.href = url;
@@ -95,6 +102,7 @@ export default function MistakePackExportDialog({ subjectId, subjectName, onClos
       setDownloadName(count === 1 ? file.name : `${file.name}（含 ${count} 个 .merror 文件）`);
     } catch (error) {
       setError(error.message || '导出失败，请重试。');
+      if (error.assetKey) setImageIssue(error);
     } finally {
       setProgress(null);
     }
@@ -166,11 +174,24 @@ export default function MistakePackExportDialog({ subjectId, subjectName, onClos
         </div>
 
         <footer className="shrink-0 space-y-2 border-t border-gray-100 px-4 py-3 sm:px-5">
-          {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
+          {error && (
+            <div className="space-y-1">
+              <p role="alert" className="text-sm text-red-700">{error}</p>
+              {imageIssue && (
+                <label className="relative inline-flex cursor-pointer rounded-md bg-blue-50 px-2 py-1.5 text-xs font-semibold text-blue-700 focus-within:ring-2 focus-within:ring-blue-500">
+                  上传该图原文件并重试
+                  <input type="file" accept="image/*" className="sr-only" onChange={event => {
+                    const file = event.target.files?.[0];
+                    if (file) void download(file);
+                  }}/>
+                </label>
+              )}
+            </div>
+          )}
           {downloadName && <p role="status" className="break-all text-xs text-green-700">已发起下载 · {downloadName}</p>}
           <div className="flex items-center gap-2">
             <span className="mr-auto text-sm font-semibold text-slate-700">已选 {selected.size} 题</span>
-            <button type="button" disabled={busy || !selected.size || Boolean(result?.error)} onClick={download}
+            <button type="button" disabled={busy || !selected.size || Boolean(result?.error)} onClick={() => download()}
               className="flex items-center gap-2 rounded-lg bg-blue-600 px-3 py-2.5 text-sm font-bold text-white hover:bg-blue-700 disabled:opacity-50">
               <Download size={16}/>{busy ? `打包中 ${progress}/${selected.size}` : '导出错题包'}
             </button>
