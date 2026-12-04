@@ -44,7 +44,7 @@ function findTitleElements() {
   return Array.from(document.querySelectorAll(selector))
     .filter(isVisible)
     .filter(el => TARGET_TITLES.includes(textOf(el)))
-    .filter(el => !el.closest('button, nav, header, footer, form, textarea, input, select'));
+    .filter(el => !el.closest('button, nav, header, footer, form, textarea, input, select, [data-mistake-analysis]'));
 }
 
 function scoreCard(el, title) {

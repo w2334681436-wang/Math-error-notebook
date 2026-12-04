@@ -4,7 +4,7 @@ import { LIST_CONTEXT_EVENT, readMistakeListState, writeMistakeListState, notify
 import { toggleNextRound, toggleMastered as toggleReviewMastered } from './reviewRoundsPatch';
 import { db } from './db';
 import { getStoredQuestionImages } from './mistakePackImages';
-import { buildAnalysisHtmlDocument, readAnalysisHtmlFile, validateAnalysisHtml } from './analysisHtml';
+import { ANALYSIS_HTML_HEIGHT_MESSAGE, buildAnalysisHtmlDocument, readAnalysisHtmlFile, validateAnalysisHtml } from './analysisHtml';
 import ImmersiveNoteReader from './ImmersiveNoteReader';
 import NoteOutlineMenu from './NoteOutlineMenu';
 import { addFirstRoundMember } from './firstRoundMembership';
@@ -1735,13 +1735,33 @@ function MistakeList({ mistakes, highlightedId, scrollRoot, onAdd, onOpen, onLoa
 }
 
 function AnalysisHtmlView({ html }) {
+  const frame = useRef(null);
+  const [height, setHeight] = useState(null);
+  const srcDoc = useMemo(() => buildAnalysisHtmlDocument(html), [html]);
+
+  useLayoutEffect(() => {
+    setHeight(null);
+    const resize = event => {
+      if (event.source !== frame.current?.contentWindow || event.origin !== 'null'
+        || event.data?.type !== ANALYSIS_HTML_HEIGHT_MESSAGE) return;
+      const measuredHeight = event.data.height;
+      if (Number.isFinite(measuredHeight) && measuredHeight > 0) {
+        setHeight(Math.min(Math.ceil(measuredHeight) + 2, 100_000));
+      }
+    };
+    window.addEventListener('message', resize);
+    return () => window.removeEventListener('message', resize);
+  }, [srcDoc]);
+
   return (
     <iframe
+      ref={frame}
       title="HTML 解析"
       sandbox="allow-scripts"
       referrerPolicy="no-referrer"
-      srcDoc={buildAnalysisHtmlDocument(html)}
-      className="block w-full h-[65vh] min-h-[280px] rounded-xl border border-gray-200 bg-white"
+      srcDoc={srcDoc}
+      style={height === null ? undefined : { height }}
+      className="block w-full h-[65vh] min-h-24 rounded-xl border border-gray-200 bg-white"
     />
   );
 }
@@ -2227,6 +2247,49 @@ function QuestionPeek({ question }) {
   );
 }
 
+function MistakeAnalysis({ question }) {
+  const [showMarkdown, setShowMarkdown] = useState(false);
+  const hasHtml = typeof question.analysisHtml === 'string' && Boolean(question.analysisHtml.trim());
+  const showHtml = hasHtml && !showMarkdown;
+  const images = question.analysisImages || (question.analysisImg ? [question.analysisImg] : []);
+  const formatButton = selected => cn('px-3 py-1.5 rounded-md', selected ? 'bg-white shadow text-green-700' : 'text-gray-500');
+
+  return (
+    <section aria-label="标准解析" data-mistake-analysis className={cn(
+      'bg-white rounded-xl p-4',
+      showHtml ? 'border border-gray-200' : 'math-answer-card border-l-4 border-green-500 shadow-sm',
+    )}>
+      <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+        <h3 className="font-bold text-green-700 text-sm">标准解析</h3>
+        {hasHtml && (
+          <div role="group" aria-label="解析格式" className="flex bg-gray-100 p-1 rounded-lg text-xs font-bold">
+            <button type="button" aria-pressed={showHtml} onClick={() => setShowMarkdown(false)} className={formatButton(showHtml)}>HTML</button>
+            <button type="button" aria-pressed={showMarkdown} onClick={() => setShowMarkdown(true)} className={formatButton(showMarkdown)}>Markdown</button>
+          </div>
+        )}
+      </div>
+      {hasHtml && <div hidden={!showHtml}><AnalysisHtmlView html={question.analysisHtml}/></div>}
+      {!showHtml && (
+        <>
+          {images.length > 0 && (
+            <div className="space-y-2 mb-3">
+              {images.map((img, idx) => (
+                <div key={idx} className="rounded-lg overflow-hidden border border-gray-100 relative shadow-sm">
+                  <img src={img} alt={`解析图片 ${idx + 1}`} className="w-full"/>
+                  {images.length > 1 && <div className="absolute top-2 left-2 bg-green-600/80 text-white text-xs px-2 py-0.5 rounded-full backdrop-blur-md">{idx + 1}/{images.length}</div>}
+                </div>
+              ))}
+            </div>
+          )}
+          <div className="mistake-rich-analysis math-answer-preview text-gray-700 leading-relaxed prose max-w-none overflow-x-auto">
+            <MarkdownView assets={question.analysisAssets || {}}>{question.analysisText || '暂无文字解析'}</MarkdownView>
+          </div>
+        </>
+      )}
+    </section>
+  );
+}
+
 // --- 错题详情：原题 + 举一反三相关题目录 ---
 function MistakeDetail({ mistake, reviewRoundNo, initialAddRelated = false, onRelatedRequestConsumed, onRemoveFromRound, onEdit, onNext, hasNext, onPrev, hasPrev, onBack }) {
   const [showAnalysis, setShowAnalysis] = useState(false);
@@ -2358,7 +2421,6 @@ function MistakeDetail({ mistake, reviewRoundNo, initialAddRelated = false, onRe
     );
   }
 
-  const analysisImages = activeQuestion.analysisImages || (activeQuestion.analysisImg ? [activeQuestion.analysisImg] : []);
   const createdAt = activeQuestion.createdAt || mistake.createdAt;
 
   return (
@@ -2416,32 +2478,16 @@ function MistakeDetail({ mistake, reviewRoundNo, initialAddRelated = false, onRe
           <button type="button" onClick={handleRemoveFromRound} disabled={!isOriginal || decisionSaving} className="math-toolbar-remove bg-red-50 text-red-500" title={`永久删除第${currentRound}轮成员记录；其他轮次保留，若无其他轮次则连原题一并删除`}><ListX size={17}/> 移出本轮</button>
         </div>
 
-        <div className={cn('space-y-4 transition-all duration-300', showAnalysis ? 'opacity-100' : 'opacity-0 h-0 overflow-hidden')}>
+        {showAnalysis && <div className="space-y-4">
           <div className="bg-yellow-50 p-4 rounded-xl border border-yellow-200 text-sm">
             <div className="font-bold text-yellow-800 mb-1 flex items-center gap-1">💡 我的复盘</div>
             <div className="text-gray-800 leading-relaxed prose prose-sm max-w-none overflow-x-auto prose-p:my-1 prose-headings:my-2 prose-pre:bg-yellow-100/60 prose-pre:text-gray-800 prose-code:text-gray-800">
               <MarkdownView>{activeQuestion.reflection || '暂无复盘记录'}</MarkdownView>
             </div>
           </div>
-          <div className="bg-white p-4 rounded-xl border-l-4 border-green-500 shadow-sm">
-            <div className="font-bold text-green-700 mb-2 text-sm">标准解析</div>
-            <div className="space-y-2 mb-3">
-              {analysisImages.map((img, idx) => (
-                <div key={idx} className="rounded-lg overflow-hidden border border-gray-100 relative shadow-sm">
-                  <img src={img} alt={`解析图片 ${idx + 1}`} className="w-full"/>
-                  {analysisImages.length > 1 && <div className="absolute top-2 left-2 bg-green-600/80 text-white text-xs px-2 py-0.5 rounded-full backdrop-blur-md">{idx + 1}</div>}
-                </div>
-              ))}
-            </div>
-            {(activeQuestion.analysisText || !activeQuestion.analysisHtml) && (
-              <div className="mistake-rich-analysis text-gray-700 leading-relaxed prose max-w-none overflow-x-auto">
-                <MarkdownView assets={activeQuestion.analysisAssets || {}}>{activeQuestion.analysisText || '暂无文字解析'}</MarkdownView>
-              </div>
-            )}
-            {showAnalysis && activeQuestion.analysisHtml && <AnalysisHtmlView html={activeQuestion.analysisHtml}/>}
-          </div>
+          <MistakeAnalysis key={activeQuestion.id} question={activeQuestion}/>
           <div className="h-20"/>
-        </div>
+        </div>}
       </div>
     </div>
   );
