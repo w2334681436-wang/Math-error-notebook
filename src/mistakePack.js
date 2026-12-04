@@ -2,11 +2,13 @@
 import { buildMistakeCard } from './searchIndex';
 import { addFirstRoundMember } from './firstRoundMembership';
 import { getImportedQuestionImages, getStoredQuestionImages } from './mistakePackImages';
+import { validateAnalysisHtml } from './analysisHtml';
 
 export const MISTAKE_PACK_FORMAT = 'MathNotebookMistakePack';
 export const MISTAKE_PACK_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 export const MISTAKE_PACK_MAX_BYTES = 24 * 1024 * 1024;
 export const MISTAKE_PACK_MAX_ITEMS = 120;
+export const EMPTY_ANALYSIS_MARKDOWN = '暂无文字解析';
 const MAX_IMAGE = 8 * 1024 * 1024;
 
 function nonempty(value, field, max = 200000) {
@@ -58,7 +60,9 @@ export async function parseMistakePack(file) {
     keys.add(key);
     const title = nonempty(raw.title, 'title', 120);
     const questionMarkdown = nonempty(raw.questionMarkdown, 'questionMarkdown', 100000);
-    const analysisText = nonempty(raw.analysisMarkdown, 'analysisMarkdown', 400000);
+    const analysisHtml = raw.analysisHtml === undefined ? undefined : validateAnalysisHtml(raw.analysisHtml);
+    const analysisMarkdown = nonempty(raw.analysisMarkdown, 'analysisMarkdown', 400000);
+    const analysisText = analysisHtml && analysisMarkdown === EMPTY_ANALYSIS_MARKDOWN ? '' : analysisMarkdown;
     const reflection = typeof raw.reflectionMarkdown === 'string' ? raw.reflectionMarkdown.slice(0, 100000) : '';
     const questionAssets = parseAssets(raw.questionAssets || [], '第' + (index + 1) + '题题干');
     const analysisAssets = parseAssets(raw.analysisAssets || [], '第' + (index + 1) + '题解析');
@@ -69,7 +73,7 @@ export async function parseMistakePack(file) {
     verifyReferences(questionMarkdown, questionAssets, title + '题干');
     verifyReferences(analysisText, analysisAssets, title + '解析');
     const tags = Array.isArray(raw.tags) ? raw.tags.filter(t => typeof t === 'string').slice(0, 15).map(t => t.slice(0, 48)) : [];
-    return { sourceId: key, title, questionMarkdown, analysisText, reflection, questionAssets, analysisAssets, tags, questionThumbnailAssetId };
+    return { sourceId: key, title, questionMarkdown, analysisText, analysisHtml, reflection, questionAssets, analysisAssets, tags, questionThumbnailAssetId };
   });
   return { subject: typeof data.subject === 'string' ? data.subject.trim() : '', items };
 }
@@ -104,6 +108,7 @@ export async function addMistakePack(db, pack, subjectId, subjectName = '', opti
           if (options.replaceExistingAnalysis === true) {
             updates.analysisText = item.analysisText;
             updates.analysisAssets = item.analysisAssets;
+            if (item.analysisHtml !== undefined) updates.analysisHtml = item.analysisHtml;
             updates.updatedAt = new Date();
             analysisUpdated++;
           }
@@ -142,6 +147,7 @@ export async function addMistakePack(db, pack, subjectId, subjectName = '', opti
           // Avoid storing base64 pictures a second and third time.
           // Legacy/manual records still support questionImages/questionImg.
           analysisText: item.analysisText, analysisAssets: item.analysisAssets,
+          analysisHtml: item.analysisHtml,
           analysisImages: [], reflection: item.reflection, tags: item.tags,
           isMastered: false, reviewLogs: [], reviewCount: 0, reviewTimes: 0,
           createdAt, updatedAt: createdAt,

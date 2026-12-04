@@ -4,6 +4,7 @@ import { LIST_CONTEXT_EVENT, readMistakeListState, writeMistakeListState, notify
 import { toggleNextRound, toggleMastered as toggleReviewMastered } from './reviewRoundsPatch';
 import { db } from './db';
 import { getStoredQuestionImages } from './mistakePackImages';
+import { buildAnalysisHtmlDocument, readAnalysisHtmlFile, validateAnalysisHtml } from './analysisHtml';
 import ImmersiveNoteReader from './ImmersiveNoteReader';
 import NoteOutlineMenu from './NoteOutlineMenu';
 import { addFirstRoundMember } from './firstRoundMembership';
@@ -1732,6 +1733,116 @@ function MistakeList({ mistakes, highlightedId, scrollRoot, onAdd, onOpen, onLoa
     </div>
   );
 }
+
+function AnalysisHtmlView({ html }) {
+  return (
+    <iframe
+      title="HTML 解析"
+      sandbox="allow-scripts"
+      referrerPolicy="no-referrer"
+      srcDoc={buildAnalysisHtmlDocument(html)}
+      className="block w-full h-[65vh] min-h-[280px] rounded-xl border border-gray-200 bg-white"
+    />
+  );
+}
+
+function AnalysisEditor({
+  label, text, onTextChange, html, onHtmlChange, images, onImagesChange, assets,
+  importing, onImportingChange,
+}) {
+  const [format, setFormat] = useState(html ? 'html' : 'markdown');
+  const [preview, setPreview] = useState(false);
+  const [htmlStatus, setHtmlStatus] = useState(null);
+  const fileInput = useRef(null);
+  const isHtml = format === 'html';
+  const toggleClass = active => cn('px-3 py-1 rounded-md', active ? 'bg-white shadow text-green-700' : 'text-gray-500');
+
+  const importHtml = async event => {
+    const file = event.target.files[0];
+    event.target.value = '';
+    if (!file) return;
+    onImportingChange(true);
+    setHtmlStatus(null);
+    try {
+      onHtmlChange(await readAnalysisHtmlFile(file));
+      setHtmlStatus({ text: `已导入 ${file.name}` });
+    } catch (error) {
+      setHtmlStatus({ text: error.message, error: true });
+    } finally {
+      onImportingChange(false);
+    }
+  };
+
+  const showPreview = () => {
+    if (isHtml) {
+      try {
+        validateAnalysisHtml(html);
+      } catch (error) {
+        setHtmlStatus({ text: error.message, error: true });
+        return;
+      }
+    }
+    setPreview(true);
+  };
+
+  return (
+    <section aria-label={label} className="border-t border-dashed pt-4 space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-sm font-bold text-gray-700">{label}</h3>
+        <div className="flex flex-wrap gap-2 text-xs font-bold">
+          <div className="flex bg-gray-100 p-1 rounded-lg" role="group" aria-label="解析格式">
+            <button type="button" aria-pressed={!isHtml} disabled={importing} onClick={() => setFormat('markdown')} className={toggleClass(!isHtml)}>Markdown</button>
+            <button type="button" aria-pressed={isHtml} disabled={importing} onClick={() => setFormat('html')} className={toggleClass(isHtml)}>HTML</button>
+          </div>
+          <div className="flex bg-gray-100 p-1 rounded-lg" role="group" aria-label="解析编辑与预览">
+            <button type="button" aria-pressed={!preview} disabled={importing} onClick={() => setPreview(false)} className={toggleClass(!preview)}>编辑</button>
+            <button type="button" aria-pressed={preview} disabled={importing} onClick={showPreview} className={toggleClass(preview)}>预览</button>
+          </div>
+        </div>
+      </div>
+      <MultiImageUpload images={images} onChange={onImagesChange}/>
+      {isHtml && !preview && (
+        <div className="flex flex-wrap items-center gap-2">
+          <input ref={fileInput} type="file" accept=".html,.htm,text/html" onChange={importHtml} className="hidden" aria-label="选择 HTML 文件"/>
+          <button type="button" onClick={() => fileInput.current?.click()} disabled={importing} className="inline-flex items-center gap-1.5 rounded-lg bg-green-50 px-3 py-2 text-sm font-medium text-green-700 disabled:opacity-60">
+            <UploadCloud size={16}/> {importing ? '正在读取…' : '导入 HTML 文件'}
+          </button>
+          {html && (
+            <button type="button" disabled={importing} onClick={() => { onHtmlChange(''); setHtmlStatus(null); }} className="px-3 py-2 text-sm text-gray-600 disabled:opacity-60">移除 HTML</button>
+          )}
+          {htmlStatus && <p role={htmlStatus.error ? 'alert' : 'status'} className={cn('break-all text-xs', htmlStatus.error ? 'text-red-600' : 'text-gray-500')}>{htmlStatus.text}</p>}
+        </div>
+      )}
+      {preview ? (
+        isHtml && html.trim() ? <AnalysisHtmlView html={html}/> : (
+          <div className="min-h-[160px] p-4 bg-gray-50 border border-gray-200 rounded-xl prose prose-sm max-w-none overflow-x-auto">
+            {!isHtml && text.trim() ? <MarkdownView assets={assets}>{text}</MarkdownView> : <span className="text-gray-400 italic">{isHtml ? '暂无 HTML 解析' : '暂无文字解析'}</span>}
+          </div>
+        )
+      ) : (
+        <textarea
+          key={format}
+          aria-label={isHtml ? 'HTML 解析代码' : 'Markdown 解析'}
+          value={isHtml ? html : text}
+          disabled={importing}
+          onChange={event => {
+            if (isHtml) {
+              onHtmlChange(event.target.value);
+              setHtmlStatus(null);
+            } else {
+              onTextChange(event.target.value);
+            }
+          }}
+          className="w-full min-h-[160px] p-3 bg-gray-50 border border-gray-200 rounded-xl font-mono text-sm outline-none focus:border-green-500 resize-y"
+          placeholder={isHtml ? '粘贴 HTML 代码，支持完整网页或代码片段' : '支持 Markdown 和 LaTeX，例如 $E=mc^2$'}
+          spellCheck={isHtml ? false : undefined}
+        />
+      )}
+      {isHtml && <p className="text-xs text-gray-500">支持 2 MB 以内的 HTML。请将样式、脚本和图片内嵌到 HTML 中，方便离线查看。</p>}
+    </section>
+  );
+}
+
 // [修改] 接收 subjectId
 function MistakeForm({ mode, initialData, onFinish, onCancel, onAddRelated, subjectId }) {
   const isEdit = mode === 'edit';
@@ -1746,13 +1857,14 @@ const [aImages, setAImages] = useState(
     initialData?.analysisImages || (initialData?.analysisImg ? [initialData.analysisImg] : [])
   );  const [reflection, setReflection] = useState(initialData?.reflection || '');
   const [analysisText, setAnalysisText] = useState(initialData?.analysisText || '');
+  const [analysisHtml, setAnalysisHtml] = useState(initialData?.analysisHtml || '');
+  const [analysisImporting, setAnalysisImporting] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [isPreviewMode, setIsPreviewMode] = useState(false);
   const [isQuestionPreviewMode, setIsQuestionPreviewMode] = useState(false);
   const [isReflectionPreviewMode, setIsReflectionPreviewMode] = useState(false);
 
   const handleSubmit = async (addRelated = false) => {
-      if (loading) return;
+      if (loading || analysisImporting) return;
   if (qImages.length === 0 && !questionMarkdown.trim()) {
     return alert("请上传题目图片，或输入 Markdown 格式的题目内容");
   }
@@ -1761,19 +1873,19 @@ const [aImages, setAImages] = useState(
 
   const now = new Date();
 
-  const data = {
-    title,
-    questionImages: qImages,
-    questionImg: qImages[0],
-    questionMarkdown,
-    analysisImages: aImages,
-    analysisImg: aImages[0] || null,
-    analysisText,
-    reflection,
-    updatedAt: now
-  };
-
   try {
+    const data = {
+      title,
+      questionImages: qImages,
+      questionImg: qImages[0],
+      questionMarkdown,
+      analysisImages: aImages,
+      analysisImg: aImages[0] || null,
+      analysisText,
+      analysisHtml: validateAnalysisHtml(analysisHtml),
+      reflection,
+      updatedAt: now
+    };
     if (isEdit) {
       await db.transaction('rw', db.mistakes, db.mistakeCards, async () => {
         await db.mistakes.update(initialData.id, data);
@@ -1881,43 +1993,22 @@ const [aImages, setAImages] = useState(
           )}
         </div>
 
-        <div className="border-t border-dashed pt-4">
-          <div className="flex justify-between items-center mb-2">
-             <label className="block text-sm font-bold text-gray-700">3. 答案解析 (支持 LaTeX)</label>
-             <div className="flex bg-gray-100 p-1 rounded-lg text-xs font-bold">
-                <button onClick={() => setIsPreviewMode(false)} className={cn("px-3 py-1 rounded-md transition-all", !isPreviewMode ? "bg-white shadow text-blue-600" : "text-gray-500")}>编辑</button>
-                <button onClick={() => setIsPreviewMode(true)} className={cn("px-3 py-1 rounded-md transition-all", isPreviewMode ? "bg-white shadow text-blue-600" : "text-gray-500")}>预览</button>
-             </div>
-          </div>
-
-<MultiImageUpload images={aImages} onChange={setAImages} />
-
-          {isPreviewMode ? (
-            <div className="w-full mt-3 p-4 bg-gray-50 border border-gray-200 rounded-xl min-h-[160px] prose prose-sm max-w-none prose-p:my-1 prose-headings:my-2">
-               {analysisText ? (
-                 <MarkdownView assets={initialData?.analysisAssets || {}}>{analysisText}</MarkdownView>
-               ) : (
-                 <span className="text-gray-400 italic">暂无内容...</span>
-               )}
-            </div>
-          ) : (
-            <textarea 
-              value={analysisText} 
-              onChange={e => setAnalysisText(e.target.value)} 
-              className="w-full mt-3 p-3 bg-gray-50 border border-gray-200 rounded-xl h-40 text-sm outline-none focus:border-green-500 resize-none font-mono" 
-              placeholder="可以使用 Markdown 和 LaTeX 公式，例如：$E=mc^2$"
-            ></textarea>
-          )}
-        </div>
+        <AnalysisEditor
+          label="3. 答案解析"
+          text={analysisText} onTextChange={setAnalysisText}
+          html={analysisHtml} onHtmlChange={setAnalysisHtml}
+          images={aImages} onImagesChange={setAImages} assets={initialData?.analysisAssets}
+          importing={analysisImporting} onImportingChange={setAnalysisImporting}
+        />
       </div>
       {isEdit && onAddRelated && (
         <section className="rounded-xl border border-violet-100 bg-violet-50/50 p-4 space-y-3">
           <h3 className="font-bold text-gray-900">举一反三</h3>
           <p className="text-xs text-gray-500">已添加 {Array.isArray(initialData.relatedQuestions) ? initialData.relatedQuestions.length : 0} 道相关题</p>
-          <button type="button" onClick={() => handleSubmit(true)} disabled={loading} className="flex items-center gap-1.5 rounded-xl bg-violet-600 px-4 py-2.5 text-sm font-bold text-white disabled:opacity-60"><Plus size={16}/> 保存并添加相关题</button>
+          <button type="button" onClick={() => handleSubmit(true)} disabled={loading || analysisImporting} className="flex items-center gap-1.5 rounded-xl bg-violet-600 px-4 py-2.5 text-sm font-bold text-white disabled:opacity-60"><Plus size={16}/> 保存并添加相关题</button>
         </section>
       )}
-      <button onClick={handleSubmit} disabled={loading} className="w-full bg-blue-600 text-white py-3.5 rounded-xl font-bold shadow-md mt-4 flex justify-center items-center gap-2"><Save size={18} /> {loading ? '保存中...' : '保存'}</button>
+      <button onClick={handleSubmit} disabled={loading || analysisImporting} className="w-full bg-blue-600 text-white py-3.5 rounded-xl font-bold shadow-md mt-4 flex justify-center items-center gap-2"><Save size={18} /> {loading ? '保存中...' : '保存'}</button>
     </div>
   );
 }
@@ -1938,14 +2029,15 @@ function RelatedQuestionForm({ initialData, defaultTitle, onSave, onCancel, onDe
   const [questionImages, setQuestionImages] = useState(() => getQuestionImages(initialData));
   const [reflection, setReflection] = useState(initialData?.reflection || '');
   const [analysisText, setAnalysisText] = useState(initialData?.analysisText || '');
+  const [analysisHtml, setAnalysisHtml] = useState(initialData?.analysisHtml || '');
+  const [analysisImporting, setAnalysisImporting] = useState(false);
   const [analysisImages, setAnalysisImages] = useState(initialData?.analysisImages || []);
   const [questionPreview, setQuestionPreview] = useState(false);
   const [reflectionPreview, setReflectionPreview] = useState(false);
-  const [analysisPreview, setAnalysisPreview] = useState(false);
   const [saving, setSaving] = useState(false);
 
   const submit = async () => {
-    if (saving) return;
+    if (saving || analysisImporting) return;
     if (!questionMarkdown.trim() && questionImages.length === 0) {
       alert('请上传题目图片，或输入 Markdown 格式的题目内容');
       return;
@@ -1963,6 +2055,7 @@ function RelatedQuestionForm({ initialData, defaultTitle, onSave, onCancel, onDe
         questionImg: questionImages[0] || null,
         reflection,
         analysisText,
+        analysisHtml: validateAnalysisHtml(analysisHtml),
         analysisImages,
         createdAt: initialData?.createdAt || now,
         updatedAt: now,
@@ -2034,29 +2127,19 @@ function RelatedQuestionForm({ initialData, defaultTitle, onSave, onCancel, onDe
         )}
       </div>
 
-      <div className="border-t border-dashed pt-4">
-        <div className="flex justify-between items-center mb-2 gap-3">
-          <label className="text-sm font-bold text-gray-700">答案解析</label>
-          <div className="flex bg-gray-100 p-1 rounded-lg text-xs font-bold">
-            <button type="button" onClick={() => setAnalysisPreview(false)} className={cn('px-3 py-1 rounded-md', !analysisPreview ? 'bg-white shadow text-green-600' : 'text-gray-500')}>编辑</button>
-            <button type="button" onClick={() => setAnalysisPreview(true)} className={cn('px-3 py-1 rounded-md', analysisPreview ? 'bg-white shadow text-green-600' : 'text-gray-500')}>预览</button>
-          </div>
-        </div>
-        <MultiImageUpload images={analysisImages} onChange={setAnalysisImages}/>
-        {analysisPreview ? (
-          <div className="min-h-[160px] mt-3 p-4 bg-gray-50 border border-gray-200 rounded-xl prose prose-sm max-w-none overflow-x-auto">
-            {analysisText.trim() ? <MarkdownView>{analysisText}</MarkdownView> : <span className="text-gray-400 italic">暂无文字解析...</span>}
-          </div>
-        ) : (
-          <textarea value={analysisText} onChange={e => setAnalysisText(e.target.value)} className="w-full min-h-[160px] mt-3 p-3 bg-gray-50 border border-gray-200 rounded-xl font-mono text-sm outline-none focus:border-green-500 resize-y" placeholder="支持 Markdown 与 LaTeX" />
-        )}
-      </div>
+      <AnalysisEditor
+        label="答案解析"
+        text={analysisText} onTextChange={setAnalysisText}
+        html={analysisHtml} onHtmlChange={setAnalysisHtml}
+        images={analysisImages} onImagesChange={setAnalysisImages} assets={initialData?.analysisAssets}
+        importing={analysisImporting} onImportingChange={setAnalysisImporting}
+      />
 
       <div className="flex gap-3">
         {initialData && onDelete && (
           <button type="button" onClick={onDelete} className="px-4 py-3.5 rounded-xl font-bold text-red-600 bg-red-50 hover:bg-red-100 flex items-center gap-2"><Trash2 size={18}/> 删除</button>
         )}
-        <button type="button" onClick={submit} disabled={saving} className="flex-1 bg-blue-600 text-white py-3.5 rounded-xl font-bold shadow-md flex justify-center items-center gap-2 disabled:opacity-60"><Save size={18}/>{saving ? '保存中...' : '保存相关题'}</button>
+        <button type="button" onClick={submit} disabled={saving || analysisImporting} className="flex-1 bg-blue-600 text-white py-3.5 rounded-xl font-bold shadow-md flex justify-center items-center gap-2 disabled:opacity-60"><Save size={18}/>{saving ? '保存中...' : '保存相关题'}</button>
       </div>
     </div>
   );
@@ -2350,9 +2433,12 @@ function MistakeDetail({ mistake, reviewRoundNo, initialAddRelated = false, onRe
                 </div>
               ))}
             </div>
-            <div className="mistake-rich-analysis text-gray-700 leading-relaxed prose max-w-none overflow-x-auto">
-              <MarkdownView assets={activeQuestion.analysisAssets || {}}>{activeQuestion.analysisText || '暂无文字解析'}</MarkdownView>
-            </div>
+            {(activeQuestion.analysisText || !activeQuestion.analysisHtml) && (
+              <div className="mistake-rich-analysis text-gray-700 leading-relaxed prose max-w-none overflow-x-auto">
+                <MarkdownView assets={activeQuestion.analysisAssets || {}}>{activeQuestion.analysisText || '暂无文字解析'}</MarkdownView>
+              </div>
+            )}
+            {showAnalysis && activeQuestion.analysisHtml && <AnalysisHtmlView html={activeQuestion.analysisHtml}/>}
           </div>
           <div className="h-20"/>
         </div>

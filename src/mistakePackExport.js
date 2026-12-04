@@ -1,5 +1,6 @@
 import { Zip, ZipPassThrough } from 'fflate';
 import {
+  EMPTY_ANALYSIS_MARKDOWN,
   MISTAKE_PACK_FORMAT,
   MISTAKE_PACK_IMAGE_TYPES,
   MISTAKE_PACK_MAX_BYTES,
@@ -138,8 +139,9 @@ async function packMistake(record, replacements) {
     questionMarkdown: record.questionMarkdown?.trim() || '题目见截图。',
     questionAssets: question.assets,
     questionThumbnailAssetId: question.extraIds[0] || '',
-    analysisMarkdown: [...analysisImagesMarkdown, record.analysisText?.trim()].filter(Boolean).join('\n\n') || '暂无文字解析',
+    analysisMarkdown: [...analysisImagesMarkdown, record.analysisText?.trim()].filter(Boolean).join('\n\n') || EMPTY_ANALYSIS_MARKDOWN,
     analysisAssets: analysis.assets,
+    analysisHtml: record.analysisHtml,
     reflectionMarkdown: record.reflection || '',
     tags: record.tags || [],
   };

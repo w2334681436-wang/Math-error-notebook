@@ -25,7 +25,7 @@ const contentOptions = [
   {
     key: 'includeAnalysisText',
     label: '标准解析文字',
-    description: '保留 Markdown 与 LaTeX 解析',
+    description: '保留 Markdown、LaTeX 与 HTML 解析',
     icon: FileText,
   },
   {

@@ -108,7 +108,7 @@ export function buildMistakeCard(mistake) {
     hasQuestionMarkdown: Boolean(normalizeSearchText(mistake.questionMarkdown)),
     relatedQuestionCount: relatedQuestions.length,
     hasReflection: Boolean(normalizeSearchText(mistake.reflection)),
-    hasAnalysis: Boolean(normalizeSearchText(mistake.analysisText) || analysisImages.length > 0),
+    hasAnalysis: Boolean(normalizeSearchText(mistake.analysisText) || mistake.analysisHtml || analysisImages.length > 0),
     isMastered: Boolean(mistake.isMastered),
     reviewCount: 0,
     searchText,

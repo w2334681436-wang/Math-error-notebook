@@ -201,7 +201,10 @@ function createMistakeRecord({
   delete record.relatedQuestions;
 
   if (!options.includeReflection) delete record.reflection;
-  if (!options.includeAnalysisText) delete record.analysisText;
+  if (!options.includeAnalysisText) {
+    delete record.analysisText;
+    delete record.analysisHtml;
+  }
   if (!options.includeReviewInfo) {
     delete record.isMastered;
     delete record.reviewLogs;
@@ -247,6 +250,16 @@ function createMistakeRecord({
   return result;
 }
 
+function appendAnalysisMarkdown(lines, record, heading) {
+  lines.push(heading, '');
+  if (record.analysisText || !record.analysisHtml) {
+    lines.push(record.analysisText || '暂无文字解析。', '');
+  }
+  if (record.analysisHtml) {
+    lines.push('HTML 解析源代码', '', record.analysisHtml.replace(/^/gm, '    '), '');
+  }
+}
+
 function createMistakeMarkdown(record, options) {
   const lines = [
     `# ${oneLine(record.title, '未命名错题')}`,
@@ -285,7 +298,7 @@ function createMistakeMarkdown(record, options) {
   }
 
   if (options.includeAnalysisText) {
-    lines.push('## 标准解析文字', '', record.analysisText || '暂无文字解析。', '');
+    appendAnalysisMarkdown(lines, record, '## 标准解析文字');
   }
 
   if (options.includeAnalysisImages) {
@@ -313,7 +326,7 @@ function createMistakeMarkdown(record, options) {
         }
       }
       if (options.includeReflection) lines.push('#### 我的复盘', '', item.reflection || '暂无复盘记录。', '');
-      if (options.includeAnalysisText) lines.push('#### 答案解析', '', item.analysisText || '暂无文字解析。', '');
+      if (options.includeAnalysisText) appendAnalysisMarkdown(lines, item, '#### 答案解析');
       if (options.includeAnalysisImages) {
         lines.push('#### 解析图片', '');
         if (item.analysisImageFiles?.length) {
@@ -550,7 +563,10 @@ export async function buildAiArchive({
       delete relatedRecord.analysisImg;
       delete relatedRecord.analysisImages;
       if (!options.includeReflection) delete relatedRecord.reflection;
-      if (!options.includeAnalysisText) delete relatedRecord.analysisText;
+      if (!options.includeAnalysisText) {
+        delete relatedRecord.analysisText;
+        delete relatedRecord.analysisHtml;
+      }
       relatedRecord.createdAt = toIsoString(item.createdAt);
       relatedRecord.updatedAt = toIsoString(item.updatedAt);
       if (options.includeQuestionImages) relatedRecord.questionImageFiles = relatedQuestionFiles;

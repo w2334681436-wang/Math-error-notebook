@@ -455,9 +455,9 @@ function findQuestionAnchor(root) {
 }
 
 function findAnalysisAnchor(root) {
-  const labels = Array.from(root.querySelectorAll('label'));
-  const label = labels.find(element => (element.textContent || '').includes('答案解析'));
-  if (label) return label;
+  const heading = Array.from(root.querySelectorAll('h3, label'))
+    .find(element => (element.textContent || '').includes('答案解析'));
+  if (heading) return heading;
 
   const candidates = Array.from(root.querySelectorAll('div, span, p'));
   return candidates
